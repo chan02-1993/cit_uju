@@ -1,0 +1,46 @@
+import pandas as pd
+import matplotlib.pyplot as plt
+
+df = pd.read_csv("pbdb_data.csv")
+
+#print(df.shape)       # (행, 열)
+#print(df.columns)     
+#print(df.head())      
+
+
+df.info()            # 열별 자료형·결측치
+
+keep = [
+    "occurrence_no", "accepted_name",
+    "early_interval", "late_interval",
+    "ref_pubyr",
+    "lng", "lat",
+    "cc", "state",
+    "formation", "environment",
+    "concentration", "orientation",
+    "preservation_quality", "collection_type", "collection_methods", "collection_size",
+    "motility",
+    "max_ma", "min_ma",
+]
+
+df = df[keep]
+
+
+df = df[df["preservation_quality"].notna()]
+
+state = ["excellent", "good", "medium", "poor"]
+color = ['r','g','b', (0,0,0)]
+
+df1 = df[df["preservation_quality"]==state[0]]
+df2 = df[df["preservation_quality"]==state[1]]
+df3 = df[df["preservation_quality"]==state[2]]
+df4 = df[df["preservation_quality"]==state[3]]
+
+plt.scatter(df1["lng"],df1["lat"],s=0.2, c = color[0])
+plt.scatter(df2["lng"],df2["lat"],s=0.2, c = color[1])
+plt.scatter(df3["lng"],df3["lat"],s=0.2, c = color[2])
+plt.scatter(df4["lng"],df4["lat"],s=0.2, c = color[3])
+
+
+plt.show()
+
