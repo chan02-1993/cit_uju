@@ -1,0 +1,56 @@
+import math, time
+from javascript import require, On
+
+mineflayer = require('mineflayer')
+
+bot = mineflayer.createBot({
+    'host': 'localhost',
+    'port': 25565,
+    'username': 'PyBot',
+})
+
+CHECK = 0.2      # 검사 간격 (초)
+MIN_MOVE = 0.1   # 이 거리(블록) 이상 앞으로 가야 "이동함"으로 판단
+
+ready = False
+
+@On(bot, 'spawn')
+def on_spawn(*args):
+    global ready
+    ready = True
+    print('스폰 완료')
+
+while not ready:
+    time.sleep(0.1)
+
+def snap(yaw):                      # 동서남북 4방향으로 맞춤
+    return round(yaw / (math.pi / 2)) * (math.pi / 2)
+
+bot.look(snap(bot.entity.yaw), 0, True)
+bot.setControlState('forward', True)
+
+pos = bot.entity.position
+px, pz = pos.x, pos.z
+stage = 0        # 0: 정상, 1: 점프 한 번 해 본 상태
+
+while True:
+    time.sleep(CHECK)
+
+    yaw = bot.entity.yaw
+    dx = round(-math.sin(yaw))
+    dz = round(-math.cos(yaw))
+
+    pos = bot.entity.position
+    moved = (pos.x - px) * dx + (pos.z - pz) * dz   # 바라보는 방향으로 간 거리
+    px, pz = pos.x, pos.z
+
+    if moved >= MIN_MOVE:                 # 잘 가고 있음
+        stage = 0
+        bot.setControlState('jump', False)
+    elif stage == 0:                      # 막힘 → 점프
+        bot.setControlState('jump', True)
+        stage = 1
+    else:                                 # 점프해도 막힘 → 오른쪽 90도
+        bot.setControlState('jump', False)
+        bot.look(snap(yaw - math.pi / 2), 0, True)
+        stage = 0
