@@ -1,0 +1,120 @@
+import math, time
+from mcrcon import MCRcon
+from javascript import require, On
+
+
+myname = "vermintide_02"
+mineflayer = require('mineflayer')
+
+botlist = []
+
+def make_bot():
+    name = 'PyBot' + str(len(botlist))
+    bot = mineflayer.createBot({
+        'host': 'localhost',
+        'port': 25565,
+        'username': name,
+    })
+    botlist.append(bot)
+    
+    @On(bot, 'spawn')
+    def on_spawn(*args):
+        print(name, '스폰 완료')
+
+make_bot()
+mbot = botlist[0]
+
+time.sleep(2)
+
+#############################################################
+ID2NAME = {}
+NAME2ID = {}
+for b in mbot.registry.blocksArray:
+    ID2NAME[b.id] = b.name
+    NAME2ID[b.name] = b.id
+
+def to_id(name):                          # 'stone' → 1
+    return NAME2ID[name]
+
+def to_name(bid):                         # 1 → 'stone'
+    return ID2NAME[bid]
+
+def get_block(x, y, z):
+    block = mbot.blockAt(Vec3(math.floor(x), math.floor(y), math.floor(z)))
+    return block.type if block else None
+def set_block(x, y, z, bid):
+    res = rcon.command(f'setblock {math.floor(x)} {math.floor(y)} {math.floor(z)} minecraft:{ID2NAME[bid]}')
+    return res.startswith('Changed')
+
+def teleport(target, x, y, z, yaw=None, pitch=None):
+    name = target if isinstance(target, str) else target.username
+    cmd = f'tp {name} {x} {y} {z}'
+    if yaw is not None and pitch is not None:
+        cmd += f' {yaw} {pitch}'
+    res = rcon.command(cmd)
+    return res.startswith('Teleported')
+
+import re
+
+def get_pos(target):
+    name = target if isinstance(target, str) else target.username
+    res = rcon.command(f'data get entity {name} Pos')
+    nums = re.findall(r'-?\d+(?:\.\d+)?(?=d)', res)   # [123.5d, 64.0d, -45.2d] → 숫자 3개
+    if len(nums) != 3:
+        return None                                  # 그런 플레이어 없음
+    return Vec3(float(nums[0]), float(nums[1]), float(nums[2]))
+
+Vec3 = require('vec3')
+
+rcon = MCRcon('localhost', '1234', port=25575)
+rcon.connect()                          # 한 번만 연결해서 계속 사용
+rcon.command(f'gamemode spectator {mbot.username}')
+
+######################################################
+
+
+mypos = get_pos(myname)
+
+make_bot()
+
+make_bot()
+
+make_bot()
+
+make_bot()
+
+make_bot()
+
+
+
+
+#엄청 많이 소환하면 3초로 부족할수도 있음.
+time.sleep(3)
+teleport(botlist[1],mypos.x,mypos.y,mypos.z)
+teleport(botlist[2],mypos.x,mypos.y,mypos.z)
+teleport(botlist[3],mypos.x,mypos.y,mypos.z)
+teleport(botlist[4],mypos.x,mypos.y,mypos.z)
+teleport(botlist[5],mypos.x,mypos.y,mypos.z)
+######################################################
+
+
+last_follow = 0
+while True:
+    p = get_pos(myname)
+    if p:
+        if time.time() - last_follow > 1:              
+            teleport(mbot, p.x, p.y + 3, p.z)
+            last_follow = time.time()
+        set_block(p.x, p.y - 1, p.z, to_id('stone'))
+
+    ##0.1초마다 반복하고싶은 코드를 작성할것.
+        
+    time.sleep(0.1)
+
+
+
+
+
+
+
+
