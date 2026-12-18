@@ -1,0 +1,215 @@
+import math, time
+from mcrcon import MCRcon
+from javascript import require, On
+
+
+myname = "vermintide_02"
+mineflayer = require('mineflayer')
+
+botlist = []
+
+def make_bot():
+    name = 'PyBot' + str(len(botlist))
+    bot = mineflayer.createBot({
+        'host': 'localhost',
+        'port': 25565,
+        'username': name,
+    })
+    botlist.append(bot)
+    
+    @On(bot, 'spawn')
+    def on_spawn(*args):
+        print(name, '스폰 완료')
+
+make_bot()
+mbot = botlist[0]
+
+time.sleep(2)
+
+
+#############################################################
+ID2NAME = {}
+NAME2ID = {}
+for b in mbot.registry.blocksArray:
+    ID2NAME[b.id] = b.name
+    NAME2ID[b.name] = b.id
+
+def to_id(name):                          # 'stone' → 1
+    return NAME2ID[name]
+
+def to_name(bid):                         # 1 → 'stone'
+    return ID2NAME[bid]
+
+def get_block(x, y, z):
+    block = mbot.blockAt(Vec3(math.floor(x), math.floor(y), math.floor(z)))
+    return block.type if block else None
+def set_block(x, y, z, bid):
+    res = rcon.command(f'setblock {math.floor(x)} {math.floor(y)} {math.floor(z)} minecraft:{ID2NAME[bid]}')
+    return res.startswith('Changed')
+
+def teleport(target, x, y, z, yaw=None, pitch=None):
+    name = target if isinstance(target, str) else target.username
+    cmd = f'tp {name} {x} {y} {z}'
+    if yaw is not None and pitch is not None:
+        cmd += f' {yaw} {pitch}'
+    res = rcon.command(cmd)
+    return res.startswith('Teleported')
+
+import re
+
+def get_pos(target):
+    name = target if isinstance(target, str) else target.username
+    res = rcon.command(f'data get entity {name} Pos')
+    nums = re.findall(r'-?\d+(?:\.\d+)?(?=d)', res)   # [123.5d, 64.0d, -45.2d] → 숫자 3개
+    if len(nums) != 3:
+        return None                                  # 그런 플레이어 없음
+    return Vec3(float(nums[0]), float(nums[1]), float(nums[2]))
+
+Vec3 = require('vec3')
+
+rcon = MCRcon('localhost', '1234', port=25575)
+rcon.connect()                          # 한 번만 연결해서 계속 사용
+rcon.command(f'gamemode spectator {mbot.username}')
+
+######################################################
+
+
+#mypos = get_pos(myname)
+
+
+######################################################
+
+"""
+while True:
+    mypos = get_pos(myname)
+    a=get_block(mypos.x, mypos.y-1, mypos.z)
+    print(a)
+    time.sleep(0.5)
+
+"""
+
+
+mypos = get_pos(myname)
+ax = mypos.x
+#ay = mypos.y
+az = mypos.z
+
+"""
+def get_height(X,Z):
+    height = 300
+    while True:
+        bid=get_block(X, height, Z)
+
+        if bid != 0:
+            break
+        
+        height -= 1
+    return height
+"""
+import json
+from javascript import eval_js
+
+def _make_heightmap_js():
+    # 함수 안에서 부르는 이유: eval_js가 지역 변수를 전부 JS로 넘기는데,
+    # 바깥(전역)에서 부르면 모듈 같은 것까지 다 넘기려고 해서 문제가 생길 수 있음
+    return eval_js('''
+        return function (bot, V, minX, minZ, maxX, maxZ, top, bottom) {
+            const airs = new Set()
+            for (const n of ['air', 'cave_air', 'void_air']) {
+                const b = bot.registry.blocksByName[n]
+                if (b) for (let s = b.minStateId; s <= b.maxStateId; s++) airs.add(s)
+            }
+            const p = V(0, 0, 0)
+            const lp = V(0, 0, 0)
+            const rows = []
+            for (let z = minZ; z <= maxZ; z++) {
+                const row = []
+                for (let x = minX; x <= maxX; x++) {
+                    p.x = x; p.y = 0; p.z = z
+                    const col = bot.world.getColumnAt(p)
+                    let h = null
+                    if (col) {
+                        lp.x = x & 15; lp.z = z & 15
+                        for (let y = top; y >= bottom; y--) {
+                            lp.y = y
+                            if (!airs.has(col.getBlockStateId(lp))) { h = y; break }
+                        }
+                    }
+                    row.push(h)
+                }
+                rows.push(row)
+            }
+            return JSON.stringify(rows)
+        }
+    ''')
+
+_heightmap_js = _make_heightmap_js()     # 프로그램 시작할 때 한 번만 만들어 둠
+
+def get_height_map(x1, z1, x2, z2, top=319, bottom=-64):
+    """hmap[z줄][x칸], hmap[0][0]은 (작은 x, 작은 z) 위치. 안 불러와진 곳은 None"""
+    minX, maxX = sorted((math.floor(x1), math.floor(x2)))
+    minZ, maxZ = sorted((math.floor(z1), math.floor(z2)))
+    s = _heightmap_js(mbot, Vec3, minX, minZ, maxX, maxZ, top, bottom,
+                      timeout=600)       # 최대 10분까지 기다림
+    return json.loads(s)
+
+
+def get_height_map_big(x1, z1, x2, z2, tile=128, wait=3):
+    """넓은 영역을 tile 크기 구역으로 나눠, 봇을 보내 가며 측정"""
+    minX, maxX = sorted((math.floor(x1), math.floor(x2)))
+    minZ, maxZ = sorted((math.floor(z1), math.floor(z2)))
+    W, H = maxX - minX + 1, maxZ - minZ + 1
+    board = [[None] * W for _ in range(H)]
+
+    for tz in range(minZ, maxZ + 1, tile):
+        for tx in range(minX, maxX + 1, tile):
+            ex, ez = min(tx + tile - 1, maxX), min(tz + tile - 1, maxZ)
+            teleport(mbot, (tx + ex) / 2, 200, (tz + ez) / 2)
+            time.sleep(wait)                       # 청크 받을 시간
+            part = get_height_map(tx, tz, ex, ez)
+            for j, row in enumerate(part):
+                board[tz - minZ + j][tx - minX:tx - minX + len(row)] = row
+            print(f'구역 ({tx},{tz}) 완료')
+    return board
+
+print("시작!")
+
+board = get_height_map_big(ax-150,az-150, ax+150,az+150)
+
+
+print("끝!")
+
+
+#board 안의 최대최소를 탐색
+bmin=99999
+bmax=-9999
+for j in range(len(board)):
+    for i in range(len(board[0])):
+        bmin = min(bmin,board[j][i])
+        bmax = max(bmax,board[j][i])
+
+
+import turtle
+turtle.tracer(0,0)
+t=turtle.Turtle()
+t.ht()
+t.up()
+t.speed(0)
+
+
+circle_size = 1000/len(board)
+for j in range(len(board)):
+    for i in range(len(board[0])):
+        t.goto((-len(board[0])//2+i)*(500/(len(board[0])//2)),(-len(board)//2+j)*(500/(len(board)//2)))
+        tc = board[j][i]
+        tc = (tc - bmin)/(bmax - bmin)
+        t.color((tc,tc,tc))
+        t.dot(circle_size)
+
+    if j%(len(board)//10)==0:
+        turtle.update()
+
+
+
+
+
