@@ -1,0 +1,255 @@
+import math, time, re, json
+from mcrcon import MCRcon
+from javascript import require, On, eval_js
+from PIL import Image
+
+
+myname = "vermintide_02"
+mineflayer = require('mineflayer')
+Vec3 = require('vec3')
+
+
+######################################################
+# 봇
+
+botlist = []
+_ready = set()
+
+def make_bot(view=10):
+    name = 'PyBot' + str(len(botlist))
+    bot = mineflayer.createBot({
+        'host': 'localhost',
+        'port': 25565,
+        'username': name,
+        'viewDistance': view,          # 봇이 받을 시야 거리 (청크 단위)
+    })
+    botlist.append(bot)
+
+    @On(bot, 'spawn')
+    def on_spawn(*args):
+        _ready.add(name)
+        print(name, '스폰 완료')
+
+    while name not in _ready:          # 스폰될 때까지 기다림
+        time.sleep(0.1)
+    return bot
+
+make_bot()
+mbot = botlist[0]
+
+
+######################################################
+# 블록 / 위치 도구
+
+ID2NAME = {}
+NAME2ID = {}
+for b in mbot.registry.blocksArray:
+    ID2NAME[b.id] = b.name
+    NAME2ID[b.name] = b.id
+
+def to_id(name):                          # 'stone' → 1
+    return NAME2ID[name]
+
+def to_name(bid):                         # 1 → 'stone'
+    return ID2NAME[bid]
+
+def get_block(x, y, z):
+    block = mbot.blockAt(Vec3(math.floor(x), math.floor(y), math.floor(z)))
+    return block.type if block else None
+
+def set_block(x, y, z, bid):
+    res = rcon.command(f'setblock {math.floor(x)} {math.floor(y)} {math.floor(z)} minecraft:{ID2NAME[bid]}')
+    return res.startswith('Changed')
+
+def teleport(target, x, y, z, yaw=None, pitch=None):
+    name = target if isinstance(target, str) else target.username
+    cmd = f'tp {name} {x} {y} {z}'
+    if yaw is not None and pitch is not None:
+        cmd += f' {yaw} {pitch}'
+    res = rcon.command(cmd)
+    return res.startswith('Teleported')
+
+def get_pos(target):
+    name = target if isinstance(target, str) else target.username
+    res = rcon.command(f'data get entity {name} Pos')
+    nums = re.findall(r'-?\d+(?:\.\d+)?(?=d)', res)   # [123.5d, 64.0d, -45.2d] → 숫자 3개
+    if len(nums) != 3:
+        return None                                  # 그런 플레이어 없음
+    return Vec3(float(nums[0]), float(nums[1]), float(nums[2]))
+
+rcon = MCRcon('localhost', '1234', port=25575)
+rcon.connect()                          # 한 번만 연결해서 계속 사용
+rcon.command(f'gamemode spectator {mbot.username}')
+
+
+######################################################
+# 높이 지도
+
+def _make_heightmap_js():
+    return eval_js('''
+        return function (bot, V, minX, minZ, maxX, maxZ, top, bottom, pattern, step) {
+            const skip = new Set()
+            const re = new RegExp(pattern)
+            for (const b of bot.registry.blocksArray) {
+                if (re.test(b.name))
+                    for (let s = b.minStateId; s <= b.maxStateId; s++) skip.add(s)
+            }
+            const p = V(0, 0, 0)
+            const lp = V(0, 0, 0)
+            const rows = []
+            for (let z = minZ; z <= maxZ; z += step) {
+                const row = []
+                for (let x = minX; x <= maxX; x += step) {
+                    p.x = x; p.y = 0; p.z = z
+                    const col = bot.world.getColumnAt(p)
+                    let h = null
+                    if (col) {
+                        lp.x = x & 15; lp.z = z & 15
+                        for (let y = top; y >= bottom; y--) {
+                            lp.y = y
+                            if (!skip.has(col.getBlockStateId(lp))) { h = y; break }
+                        }
+                    }
+                    row.push(h)
+                }
+                rows.push(row)
+            }
+            return JSON.stringify(rows)
+        }
+    ''')
+
+def _make_missing_js():
+    return eval_js('''
+        return function (bot, V, minX, minZ, maxX, maxZ) {
+            const p = V(0, 0, 0)
+            let miss = 0
+            for (let cz = Math.floor(minZ / 16); cz <= Math.floor(maxZ / 16); cz++)
+                for (let cx = Math.floor(minX / 16); cx <= Math.floor(maxX / 16); cx++) {
+                    p.x = cx * 16; p.y = 0; p.z = cz * 16
+                    if (!bot.world.getColumnAt(p)) miss++
+                }
+            return miss
+        }
+    ''')
+
+_heightmap_js = _make_heightmap_js()
+_missing_js = _make_missing_js()
+
+AIR_ONLY = '^(air|cave_air|void_air)$'
+NO_TREES = ('^(air|cave_air|void_air|mangrove_roots|vine|bee_nest|mushroom_stem|bamboo|bamboo_sapling)$'
+            '|_leaves$|_log$|_wood$|_stem$|_hyphae$|_mushroom_block$')
+
+
+def wait_chunks(bot, x1, z1, x2, z2, timeout=30):
+    """구역 안의 청크가 전부 도착할 때까지 기다림. 다 오면 True"""
+    end = time.time() + timeout
+    while time.time() < end:
+        if _missing_js(bot, Vec3, x1, z1, x2, z2) == 0:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def get_height_map(x1, z1, x2, z2, step=1, top=319, bottom=-64,
+                   ignore_trees=True, bot=None):
+    bot = bot or mbot
+    minX, maxX = sorted((math.floor(x1), math.floor(x2)))
+    minZ, maxZ = sorted((math.floor(z1), math.floor(z2)))
+    pattern = NO_TREES if ignore_trees else AIR_ONLY
+    s = _heightmap_js(bot, Vec3, minX, minZ, maxX, maxZ, top, bottom, pattern, step,
+                      timeout=600)
+    return json.loads(s)
+
+
+def save_height_png(board, filename='height.png', scale=1):
+    H, W = len(board), len(board[0])
+    vals = [v for row in board for v in row if v is not None]
+    if not vals:
+        print('높이 값이 없어서 저장하지 않음')
+        return
+    bmin, bmax = min(vals), max(vals)
+    span = max(bmax - bmin, 1)                          # 전부 같은 높이일 때 0으로 나누기 방지
+
+    pixels = []
+    for row in board:
+        for h in row:
+            if h is None:
+                pixels.append((255, 0, 0))              # 빈 칸은 빨간색
+            else:
+                c = int((h - bmin) / span * 255)
+                pixels.append((c, c, c))                # 높을수록 밝게
+
+    img = Image.new('RGB', (W, H))
+    img.putdata(pixels)
+    if scale > 1:
+        img = img.resize((W * scale, H * scale), Image.NEAREST)
+    img.save(filename)
+    print(filename, '저장 완료')
+
+
+def get_height_map_big(x1, z1, x2, z2, step=1, tile=256, nbots=4, timeout=30,
+                       ignore_trees=True, filename=None, scale=1):
+    minX, maxX = sorted((math.floor(x1), math.floor(x2)))
+    minZ, maxZ = sorted((math.floor(z1), math.floor(z2)))
+    W, H = maxX - minX + 1, maxZ - minZ + 1             # board 칸 수 (step과 무관)
+
+    # 실제 측정 범위: 가운데는 그대로, 한 칸 = step블록
+    cx, cz = minX + W // 2, minZ + H // 2
+    wminX = cx - (W // 2) * step
+    wminZ = cz - (H // 2) * step
+    wmaxX = wminX + (W - 1) * step
+    wmaxZ = wminZ + (H - 1) * step
+    print(f'측정 범위: x {wminX}~{wmaxX}, z {wminZ}~{wmaxZ} '
+          f'({wmaxX - wminX + 1} x {wmaxZ - wminZ + 1} 블록)')
+
+    # 봇 준비
+    while len(botlist) < nbots:
+        b = make_bot()
+        rcon.command(f'gamemode spectator {b.username}')
+    bots = botlist[:nbots]
+
+    tile = max(step, tile // step * step)               # tile을 step의 배수로
+    tiles = []
+    for tz in range(wminZ, wmaxZ + 1, tile):
+        for tx in range(wminX, wmaxX + 1, tile):
+            tiles.append((tx, tz, min(tx + tile - 1, wmaxX), min(tz + tile - 1, wmaxZ)))
+
+    board = [[None] * W for _ in range(H)]
+    t0 = time.time()
+
+    for k in range(0, len(tiles), nbots):
+        batch = list(zip(bots, tiles[k:k + nbots]))
+
+        for bot, (tx, tz, ex, ez) in batch:             # 1) 봇들을 동시에 보냄
+            teleport(bot, (tx + ex) / 2, 200, (tz + ez) / 2)
+
+        for bot, (tx, tz, ex, ez) in batch:             # 2) 각자 청크 오면 측정
+            if not wait_chunks(bot, tx, tz, ex, ez, timeout):
+                print(f'  경고: ({tx},{tz}) 청크 일부 못 받음')
+            part = get_height_map(tx, tz, ex, ez, step=step,
+                                  ignore_trees=ignore_trees, bot=bot)
+            r0, c0 = (tz - wminZ) // step, (tx - wminX) // step
+            for j, row in enumerate(part):
+                board[r0 + j][c0:c0 + len(row)] = row
+
+        done = min(k + nbots, len(tiles))
+        print(f'{done}/{len(tiles)} 구역 완료 ({time.time() - t0:.0f}초)')
+
+    if filename is None:
+        filename = f'height_step{step}.png'
+    save_height_png(board, filename, scale=scale)
+    return board
+
+
+######################################################
+# 실행 
+
+mypos = get_pos(myname)
+ax = mypos.x
+az = mypos.z
+
+print("시작!")
+
+board = get_height_map_big(ax-100, az-100, ax+100, az+100, step=10)
+
+print("끝!")
