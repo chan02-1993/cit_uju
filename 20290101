@@ -1,0 +1,169 @@
+"""
+지형 복구와 평가 (서버 필요 없음)
+
+    inp, answer = make_input(height, interval)        # 정답 → n x n 입력 + m x m 정답
+    pred = restore_smooth(inp, interval, 'cubic')     # n x n → m x m
+    print(evaluate(pred, answer, interval))           # {'rmse': ..., 'mae': ..., ...}
+
+크기 관계:  m = (n - 1) * interval + 1
+"""
+import numpy as np
+from scipy.interpolate import RectBivariateSpline
+
+MISSING = -999
+METHODS = ['nearest', 'linear', 'cubic']
+
+
+def out_size(n, interval):
+    """입력 한 변 n → 복구된 한 변 m"""
+    return (n - 1) * interval + 1
+
+
+def make_input(height, interval, n=None, row=0, col=0):
+    """
+    정답 지도에서 interval 간격으로 점을 뽑아 입력을 만듦.
+    n: 입력 한 변 크기 (None이면 들어가는 만큼 최대)
+    row, col: 정답 지도 안에서 시작할 칸 (꼭짓점)
+    반환: (inp: n x n, answer: m x m)   answer는 정답에서 같은 영역을 m x m으로 자른 것
+    """
+    H, W = height.shape
+    n_max = (min(H - row, W - col) - 1) // interval + 1
+    n = n_max if n is None else n
+    if n > n_max:
+        raise ValueError(f'n={n}은 너무 큽니다 (이 위치에서 최대 {n_max})')
+    m = out_size(n, interval)
+    answer = np.asarray(height[row:row + m, col:col + m])
+    inp = answer[::interval, ::interval].copy()
+    return inp, answer
+
+
+# ── 파일 단위 작업: 압축 → 복구 → 평가 ─────────────────
+
+def compress_file(name, interval, n=None, row=0, col=0, folder='maps', out='compressed'):
+    """
+    원본 지도(folder/name)에서 interval 간격으로 n x n을 뽑아 out 폴더에 npy로 저장.
+    파일: compressed/map_0000_i4.npy (+ .json에 원본 이름/폴더, 위치, interval 기록)
+    반환: 압축 파일 이름
+    """
+    import data_tools as dt
+    height, _, meta = dt.load_map(name, folder)
+    inp, _ = make_input(height, interval, n, row, col)
+    cname = f'{name}_i{interval}'
+    x, z = meta.get('x'), meta.get('z')
+    dt.save_map(inp, cname, out,
+                source=name, source_folder=folder, interval=interval, row=row, col=col,
+                x=None if x is None else x + col, z=None if z is None else z + row,
+                step=interval)
+    print(f'{cname}.npy 저장 완료 ({inp.shape[0]} x {inp.shape[1]})')
+    return cname
+
+
+def restore_file(cname, method='linear', folder='compressed', save=True):
+    """
+    압축 파일만 가지고 복구. save면 compressed/map_0000_i4_linear.npy로도 저장.
+    반환: 복구된 배열 (m x m, 실수)
+    """
+    import data_tools as dt, os
+    inp, _, meta = dt.load_map(cname, folder)
+    pred = restore_smooth(inp, meta['interval'], method)
+    if save:
+        np.save(os.path.join(folder, f'{cname}_{method}.npy'), pred.astype(np.float32))
+    return pred
+
+
+def evaluate_file(cname, pred, folder='compressed'):
+    """복구 결과를 압축 파일에 기록된 원본 지도의 같은 영역과 비교"""
+    import data_tools as dt
+    _, _, meta = dt.load_map(cname, folder)
+    height, _, _ = dt.load_map(meta['source'], meta.get('source_folder', 'maps'))
+    m = pred.shape[0]
+    r, c = meta['row'], meta['col']
+    answer = height[r:r + m, c:c + m]
+    return evaluate(pred, answer, meta['interval'])
+
+
+def restore_smooth(inp, interval, method='linear'):
+    """
+    완만하게 채워서 복구. method: 'nearest' | 'linear' | 'cubic'
+    입력 점은 그대로 지나가고, 사이만 채움. 반환: m x m (실수)
+    """
+    inp = np.asarray(inp, dtype=float)
+    n = inp.shape[0]
+    m = out_size(n, interval)
+    if interval == 1:
+        return inp.copy()
+
+    if method == 'nearest':
+        idx = np.rint(np.arange(m) / interval).astype(int)
+        return inp[np.ix_(idx, idx)]
+
+    k = {'linear': 1, 'cubic': 3}[method]
+    if n <= k:
+        raise ValueError(f'{method} 보간에는 한 변에 점이 {k + 1}개 이상 필요합니다')
+    grid = np.arange(n) * interval               # 입력 점의 위치
+    spline = RectBivariateSpline(grid, grid, inp, kx=k, ky=k, s=0)
+    q = np.arange(m)
+    return spline(q, q)
+
+
+def restore_ml(inp, interval, model=None):
+    """ML로 복구 (미완성). 지금은 모델이 없으면 cubic 결과를 돌려줌"""
+    base = restore_smooth(inp, interval, 'cubic')
+    if model is None:
+        return base
+    # TODO: 모델이 (base → 보정값)을 예측하도록 학습한 뒤 여기서 더해 주기
+    #       return base + model.predict(base)
+    raise NotImplementedError('ML 복구는 아직 만들지 않았습니다')
+
+
+def evaluate(pred, answer, interval=1, skip_known=True):
+    """
+    복구 결과와 정답 비교.
+    skip_known: 입력으로 줬던 점(항상 정답과 같음)은 빼고 계산
+    반환: {'rmse', 'mae', 'exact', 'within1', 'max', 'count'}
+    """
+    pred = np.asarray(pred, dtype=float)
+    answer = np.asarray(answer, dtype=float)
+    if pred.shape != answer.shape:
+        raise ValueError(f'크기가 다릅니다: {pred.shape} vs {answer.shape}')
+
+    mask = answer != MISSING
+    if skip_known and interval > 1:
+        known = np.zeros_like(mask)
+        known[::interval, ::interval] = True
+        mask &= ~known
+
+    d = pred[mask] - answer[mask]
+    if d.size == 0:
+        return {'rmse': 0.0, 'mae': 0.0, 'exact': 1.0, 'within1': 1.0, 'max': 0.0, 'count': 0}
+    r = np.abs(np.rint(pred[mask]) - answer[mask])     # 높이는 정수라 반올림해서 비교
+    return {
+        'rmse': float(np.sqrt(np.mean(d ** 2))),
+        'mae': float(np.mean(np.abs(d))),
+        'exact': float(np.mean(r == 0)),
+        'within1': float(np.mean(r <= 1)),
+        'max': float(np.max(np.abs(d))),
+        'count': int(d.size),
+    }
+
+
+def compare_at(small, big, x, z, big_x=0, big_z=0):
+    """
+    small을, big에서 꼭짓점 (x, z)부터 small 크기만큼 잘라낸 것과 비교.
+    x, z가 월드 좌표면 big_x, big_z에 big의 꼭짓점 월드 좌표를 넣음 (json의 x, z).
+    반환: evaluate 결과 사전
+    """
+    small = np.asarray(small)
+    h, w = small.shape
+    c, r = x - big_x, z - big_z                  # big 안에서의 열, 행 위치
+    if r < 0 or c < 0 or r + h > big.shape[0] or c + w > big.shape[1]:
+        raise ValueError('잘라낼 영역이 큰 데이터 밖으로 나갑니다')
+    return evaluate(small, big[r:r + h, c:c + w], skip_known=False)
+
+
+def roughness(height):
+    """험준함: 옆 칸과의 높이 차이의 표준편차 (클수록 굴곡이 심함)"""
+    a = np.asarray(height, dtype=float)
+    dx = np.diff(a, axis=1).ravel()
+    dz = np.diff(a, axis=0).ravel()
+    return float(np.std(np.concatenate([dx, dz])))
